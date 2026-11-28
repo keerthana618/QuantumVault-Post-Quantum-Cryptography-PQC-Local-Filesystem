@@ -26,6 +26,8 @@ from .filevault import (
     encrypt_file,
     encrypt_file_bytes,
 )
+from .manifest import ManifestEntry, ManifestError, load_manifest
+from .vault import FileVault
 
 __all__ = [
     "CryptoError",
@@ -53,4 +55,8 @@ __all__ = [
     "encrypt_file_bytes",
     "decrypt_file",
     "decrypt_file_bytes",
+    "FileVault",
+    "ManifestEntry",
+    "ManifestError",
+    "load_manifest",
 ]

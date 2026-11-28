@@ -10,9 +10,25 @@ QuantumVault is a Python cryptography prototype for a local-filesystem vault. It
 - **HKDF-SHA256**: RFC 5869 key derivation for strong input key material
 - **Argon2id keystore**: password-protected private-key storage with AES-256-GCM
 - **File envelope**: versioned ML-KEM + HKDF-SHA256 + AES-256-GCM encrypted file blobs
+- **Local vault workflow**: add/get operations, UUID-bound blobs, and a SHA-256-backed JSON manifest
 - **Error handling**: normalized cryptographic exceptions for invalid keys, unavailable backends, and decryption failures
 
 The cryptographic modules are in `crypto/`. Unit tests are in `tests/`, and native backend round-trip checks are in `scripts/`.
+
+The `FileVault` API adds a file to a vault directory and restores it by ID:
+
+```python
+from crypto import FileVault, MLKEM
+
+public_key, secret_key = MLKEM("ML-KEM-768").generate_keypair()
+vault = FileVault("./my-vault")
+entry = vault.add("./report.pdf", public_key)
+restored_path = vault.get(entry.file_id, secret_key)
+```
+
+New blobs use the version 2 format, which authenticates a random file ID as
+AES-GCM associated data. Version 1 blobs remain decryptable. See
+[`docs/DESIGN.md`](docs/DESIGN.md) for the format layout and manifest behavior.
 
 ## Requirements
 
@@ -82,4 +98,4 @@ Use `python -c "import oqs; print(oqs.get_enabled_kem_mechanisms())"` to inspect
 
 The ML-KEM, ML-DSA, AES-GCM, HKDF-SHA256, password-protected keystore, and file-envelope layers have working implementations and tests. ML-KEM and ML-DSA round-trip checks pass against the native standardized mechanisms in the configured liboqs build.
 
-This repository is a cryptographic component prototype, not yet a complete production vault application. A higher-level file vault workflow, metadata format, secure CLI or GUI, key lifecycle management, backup and recovery, and hardened end-to-end integration are not yet implemented.
+This repository is a cryptographic component prototype, not yet a complete production vault application. The initial local add/get workflow and metadata format are implemented, but a secure CLI or GUI, key lifecycle management, backup and recovery, and hardened end-to-end integration are not yet implemented.
