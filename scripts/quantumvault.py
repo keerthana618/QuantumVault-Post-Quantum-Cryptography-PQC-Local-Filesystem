@@ -1,0 +1,138 @@
+"""Command-line interface for the local QuantumVault prototype."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from crypto import (
+    MLKEM,
+    FileVault,
+)
+from crypto.errors import CryptoError, KeystoreError
+from crypto.keystore import change_password, load_private_key, save_private_key
+
+
+def _password(prompt: str) -> str:
+    password = getpass.getpass(prompt)
+    if not password:
+        raise ValueError("Password must not be empty.")
+    return password
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="quantumvault")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init = subparsers.add_parser("init", help="initialize a vault directory")
+    init.add_argument("vault", help="vault directory")
+
+    keygen = subparsers.add_parser("keygen", help="generate an ML-KEM keypair")
+    keygen.add_argument("--variant", default="ML-KEM-768", choices=("ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"))
+    keygen.add_argument("--public-key", required=True)
+    keygen.add_argument("--secret-key", required=True)
+
+    add = subparsers.add_parser("add", help="encrypt and add a file")
+    add.add_argument("vault")
+    add.add_argument("source")
+    add.add_argument("--public-key", required=True)
+
+    subparsers.add_parser("list", help="list vault files").add_argument("vault")
+
+    get = subparsers.add_parser("get", help="decrypt and restore a file")
+    get.add_argument("vault")
+    get.add_argument("file_id")
+    get.add_argument("--secret-key", required=True)
+    get.add_argument("--destination")
+
+    delete = subparsers.add_parser("delete", help="delete a vault file")
+    delete.add_argument("vault")
+    delete.add_argument("file_id")
+
+    change = subparsers.add_parser("change-password", help="change a private-key password")
+    change.add_argument("secret_key")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        if args.command == "init":
+            root = Path(args.vault)
+            (root / "files").mkdir(parents=True, exist_ok=True)
+            (root / "restored").mkdir(parents=True, exist_ok=True)
+            print(root)
+            return 0
+
+        if args.command == "keygen":
+            public_key, secret_key = MLKEM(args.variant).generate_keypair()
+            public_path = Path(args.public_key)
+            public_path.parent.mkdir(parents=True, exist_ok=True)
+            public_path.write_bytes(public_key)
+            os.chmod(public_path, 0o644)
+            password = _password("New private-key password: ")
+            confirmation = _password("Confirm private-key password: ")
+            if password != confirmation:
+                raise ValueError("Passwords do not match.")
+            save_private_key(args.secret_key, secret_key, password)
+            print(public_path)
+            print(args.secret_key)
+            return 0
+
+        if args.command == "add":
+            public_key = Path(args.public_key).read_bytes()
+            entry = FileVault(args.vault).add(args.source, public_key)
+            print(entry.file_id)
+            return 0
+
+        if args.command == "list":
+            entries = FileVault(args.vault).list()
+            if not entries:
+                print("No files.")
+                return 0
+            for entry in entries:
+                print(f"{entry.file_id}\t{entry.original_name}\t{entry.size}")
+            return 0
+
+        if args.command == "get":
+            password = _password("Private-key password: ")
+            secret_key = load_private_key(args.secret_key, password)
+            restored = FileVault(args.vault).get(
+                args.file_id,
+                secret_key,
+                args.destination,
+            )
+            print(restored)
+            return 0
+
+        if args.command == "delete":
+            entry = FileVault(args.vault).delete(args.file_id)
+            print(entry.file_id)
+            return 0
+
+        if args.command == "change-password":
+            old_password = _password("Current private-key password: ")
+            new_password = _password("New private-key password: ")
+            confirmation = _password("Confirm private-key password: ")
+            if new_password != confirmation:
+                raise ValueError("Passwords do not match.")
+            change_password(args.secret_key, old_password, new_password)
+            print(args.secret_key)
+            return 0
+    except (CryptoError, KeystoreError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

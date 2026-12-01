@@ -28,6 +28,7 @@ from .filevault import (
 )
 from .manifest import ManifestEntry, ManifestError, load_manifest
 from .vault import FileVault
+from .keystore import change_password, load_private_key, save_private_key
 
 __all__ = [
     "CryptoError",
@@ -59,4 +60,7 @@ __all__ = [
     "ManifestEntry",
     "ManifestError",
     "load_manifest",
+    "save_private_key",
+    "load_private_key",
+    "change_password",
 ]

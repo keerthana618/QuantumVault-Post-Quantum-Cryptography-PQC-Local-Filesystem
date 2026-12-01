@@ -142,6 +142,21 @@ def test_file_vault_add_get_round_trip_and_manifest_hash(tmp_path):
     assert os.stat(restored_path).st_mode & 0o777 == 0o600
 
 
+def test_filevault_list_and_delete(tmp_path):
+    kem = MLKEM("ML-KEM-768")
+    public_key, _ = kem.generate_keypair()
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"delete me")
+    vault = FileVault(tmp_path / "vault")
+
+    entry = vault.add(source, public_key)
+
+    assert vault.list() == [entry]
+    assert vault.delete(entry.file_id) == entry
+    assert vault.list() == []
+    assert not (vault.files_dir / f"{entry.file_id}.qv").exists()
+
+
 def test_filevault_nonce_never_repeats_in_10000_encryptions(monkeypatch):
     import crypto.filevault as filevault
 

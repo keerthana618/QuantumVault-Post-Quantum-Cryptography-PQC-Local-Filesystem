@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+from pathlib import Path
 
 from argon2.low_level import Type, hash_secret_raw
 
@@ -69,10 +70,12 @@ def save_private_key(path: str, private_key: bytes, password, params: dict | Non
     }
  
     # Create with 600 from the start (no window where it is world-readable)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    key_path = Path(path)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(doc, f)
-    os.chmod(path, 0o600)
+    os.chmod(key_path, 0o600)
  
  
 def load_private_key(path: str, password) -> bytes:
@@ -95,4 +98,15 @@ def load_private_key(path: str, password) -> bytes:
         return decrypt(key, blob, _header_aad(version, salt, params))
     except DecryptionError as exc:
         raise WrongPasswordError("Wrong password or corrupted key file.") from exc
+
+
+def change_password(
+    path: str,
+    old_password,
+    new_password,
+    params: dict | None = None,
+) -> None:
+    """Re-encrypt a private key with a new password."""
+    private_key = load_private_key(path, old_password)
+    save_private_key(path, private_key, new_password, params)
  

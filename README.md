@@ -92,6 +92,22 @@ Run native ML-DSA checks:
 python scripts/check_sig_roundtrip.py
 ```
 
+## CLI
+
+The local CLI supports initialization, key generation, add/list/get/delete,
+and private-key password changes:
+
+```bash
+python scripts/quantumvault.py init ./my-vault
+python scripts/quantumvault.py keygen --variant ML-KEM-768 \
+  --public-key ./public.key --secret-key ./secret.key
+python scripts/quantumvault.py add ./my-vault ./report.pdf --public-key ./public.key
+python scripts/quantumvault.py list ./my-vault
+python scripts/quantumvault.py get ./my-vault <file-id> --secret-key ./secret.key
+python scripts/quantumvault.py delete ./my-vault <file-id>
+python scripts/quantumvault.py change-password ./secret.key
+```
+
 Use `python -c "import oqs; print(oqs.get_enabled_kem_mechanisms())"` to inspect available ML-KEM mechanisms and `python -c "import oqs; print(oqs.get_enabled_sig_mechanisms())"` to inspect available ML-DSA mechanisms.
 
 ## Project status

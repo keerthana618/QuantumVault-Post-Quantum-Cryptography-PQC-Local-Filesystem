@@ -122,3 +122,31 @@ class FileVault:
         )
         _write_private_file(output_path, plaintext)
         return output_path
+
+    def list(self) -> list[ManifestEntry]:
+        """Return vault entries ordered by creation time and file ID."""
+        entries = load_manifest(self.manifest_path)
+        return sorted(entries.values(), key=lambda entry: (entry.created_at, entry.file_id))
+
+    def delete(self, file_id: str) -> ManifestEntry:
+        """Remove a manifest entry and its encrypted blob."""
+        try:
+            normalized_id = str(UUID(file_id))
+        except (ValueError, AttributeError) as exc:
+            raise DecryptionError("Requested file ID is invalid.") from exc
+
+        entries = load_manifest(self.manifest_path)
+        try:
+            entry = entries.pop(normalized_id)
+        except KeyError as exc:
+            raise DecryptionError(f"File ID {normalized_id} is not in the vault manifest.") from exc
+
+        save_manifest(self.manifest_path, entries)
+        blob_path = self.files_dir / f"{normalized_id}.qv"
+        try:
+            blob_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise DecryptionError(f"Could not delete encrypted file {blob_path}: {exc}") from exc
+        return entry

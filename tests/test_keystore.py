@@ -50,3 +50,13 @@ def test_same_password_gives_different_files(tmp_path):
     keystore.save_private_key(a, SECRET, "pw", FAST)
     keystore.save_private_key(b, SECRET, "pw", FAST)
     assert open(a).read() != open(b).read()
+
+
+def test_change_password(tmp_path):
+    path = str(tmp_path / "nested" / "k.key")
+    keystore.save_private_key(path, SECRET, "old password", FAST)
+    keystore.change_password(path, "old password", "new password", FAST)
+
+    assert keystore.load_private_key(path, "new password") == SECRET
+    with pytest.raises(WrongPasswordError):
+        keystore.load_private_key(path, "old password")
