@@ -11,7 +11,13 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from .errors import DecryptionError
-from .filevault import decrypt_file_bytes, encrypt_file_bytes
+from .filevault import (
+    CHUNK_SIZE,
+    FORMAT_VERSION,
+    decrypt_file_bytes,
+    decrypt_file_stream,
+    encrypt_file_stream,
+)
 from .manifest import ManifestEntry, load_manifest, save_manifest
 
 
@@ -54,34 +60,56 @@ class FileVault:
     ) -> ManifestEntry:
         """Encrypt a source file, store it by random ID, and record its metadata."""
         source_path = Path(source)
-        plaintext = source_path.read_bytes()
+        plaintext_size = source_path.stat().st_size
         entries = load_manifest(self.manifest_path)
         file_uuid = uuid4()
         if str(file_uuid) in entries:
             raise FileExistsError(f"Vault already contains file ID {file_uuid}.")
-        blob = encrypt_file_bytes(public_key, plaintext, variant, file_uuid.bytes)
-        entry = ManifestEntry(
-            file_id=str(file_uuid),
-            original_name=source_path.name,
-            size=len(plaintext),
-            created_at=datetime.now(timezone.utc).isoformat(),
-            blob_sha256=hashlib.sha256(blob).hexdigest(),
-        )
-
         self.files_dir.mkdir(parents=True, exist_ok=True)
-        blob_path = self.files_dir / f"{entry.file_id}.qv"
-        file_descriptor = os.open(
-            blob_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
-        )
-        with os.fdopen(file_descriptor, "wb") as encrypted_file:
-            encrypted_file.write(blob)
-        os.chmod(blob_path, 0o600)
+        blob_path = self.files_dir / f"{file_uuid}.qv"
+        temp_path: str | None = None
+        try:
+            with source_path.open("rb") as source_file, tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.files_dir,
+                prefix=f".{file_uuid}.",
+                suffix=".tmp",
+                delete=False,
+            ) as encrypted_file:
+                temp_path = encrypted_file.name
+                os.chmod(temp_path, 0o600)
+                encrypt_file_stream(
+                    public_key,
+                    source_file,
+                    encrypted_file,
+                    plaintext_size,
+                    variant,
+                    file_uuid.bytes,
+                )
+                encrypted_file.flush()
+                os.fsync(encrypted_file.fileno())
 
-        entries[entry.file_id] = entry
-        save_manifest(self.manifest_path, entries)
-        return entry
+            blob_hash = hashlib.sha256()
+            with open(temp_path, "rb") as encrypted_file:
+                while chunk := encrypted_file.read(CHUNK_SIZE):
+                    blob_hash.update(chunk)
+            os.link(temp_path, blob_path)
+            os.unlink(temp_path)
+            temp_path = None
+
+            entry = ManifestEntry(
+                file_id=str(file_uuid),
+                original_name=source_path.name,
+                size=plaintext_size,
+                created_at=datetime.now(timezone.utc).isoformat(),
+                blob_sha256=blob_hash.hexdigest(),
+            )
+            entries[entry.file_id] = entry
+            save_manifest(self.manifest_path, entries)
+            return entry
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     def get(
         self,
@@ -103,25 +131,68 @@ class FileVault:
             raise DecryptionError(f"File ID {normalized_id} is not in the vault manifest.") from exc
 
         blob_path = self.files_dir / f"{normalized_id}.qv"
+        actual_hash = hashlib.sha256()
         try:
-            blob = blob_path.read_bytes()
+            with blob_path.open("rb") as encrypted_file:
+                version = encrypted_file.read(1)
+                encrypted_file.seek(0)
+                while chunk := encrypted_file.read(CHUNK_SIZE):
+                    actual_hash.update(chunk)
         except OSError as exc:
             raise DecryptionError(f"Could not read encrypted file {blob_path}: {exc}") from exc
-        actual_hash = hashlib.sha256(blob).hexdigest()
-        if not hmac.compare_digest(actual_hash, entry.blob_sha256):
+        if not hmac.compare_digest(actual_hash.hexdigest(), entry.blob_sha256):
             raise DecryptionError("Stored file blob does not match its manifest hash.")
-
-        plaintext = decrypt_file_bytes(secret_key, blob, variant, UUID(normalized_id).bytes)
-        if len(plaintext) != entry.size:
-            raise DecryptionError("Decrypted file size does not match its manifest entry.")
 
         output_path = (
             Path(destination)
             if destination is not None
             else self.root / "restored" / entry.original_name
         )
-        _write_private_file(output_path, plaintext)
-        return output_path
+        if version != bytes((FORMAT_VERSION,)):
+            try:
+                blob = blob_path.read_bytes()
+            except OSError as exc:
+                raise DecryptionError(f"Could not read encrypted file {blob_path}: {exc}") from exc
+            plaintext = decrypt_file_bytes(
+                secret_key,
+                blob,
+                variant,
+                UUID(normalized_id).bytes,
+            )
+            if len(plaintext) != entry.size:
+                raise DecryptionError("Decrypted file size does not match its manifest entry.")
+            _write_private_file(output_path, plaintext)
+            return output_path
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path: str | None = None
+        try:
+            with blob_path.open("rb") as encrypted_file, tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=output_path.parent,
+                prefix=f".{output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as plaintext_file:
+                temp_path = plaintext_file.name
+                os.chmod(temp_path, 0o600)
+                plaintext_size = decrypt_file_stream(
+                    secret_key,
+                    encrypted_file,
+                    plaintext_file,
+                    variant,
+                    UUID(normalized_id).bytes,
+                )
+                if plaintext_size != entry.size:
+                    raise DecryptionError("Decrypted file size does not match its manifest entry.")
+                plaintext_file.flush()
+                os.fsync(plaintext_file.fileno())
+            os.replace(temp_path, output_path)
+            os.chmod(output_path, 0o600)
+            return output_path
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     def list(self) -> list[ManifestEntry]:
         """Return vault entries ordered by creation time and file ID."""

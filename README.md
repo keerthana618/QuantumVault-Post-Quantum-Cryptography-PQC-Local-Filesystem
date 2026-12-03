@@ -9,8 +9,8 @@ QuantumVault is a Python cryptography prototype for a local-filesystem vault. It
 - **AES-256-GCM**: random-nonced authenticated encryption with optional AAD
 - **HKDF-SHA256**: RFC 5869 key derivation for strong input key material
 - **Argon2id keystore**: password-protected private-key storage with AES-256-GCM
-- **File envelope**: versioned ML-KEM + HKDF-SHA256 + AES-256-GCM encrypted file blobs
-- **Local vault workflow**: add/get operations, UUID-bound blobs, and a SHA-256-backed JSON manifest
+- **File envelope**: versioned ML-KEM + HKDF-SHA256 + AES-256-GCM blobs, with 1 MiB streaming chunks and unique counter-based nonces
+- **Local vault workflow**: streaming add/get operations, UUID-bound blobs, and a SHA-256-backed JSON manifest
 - **Error handling**: normalized cryptographic exceptions for invalid keys, unavailable backends, and decryption failures
 
 The cryptographic modules are in `crypto/`. Unit tests are in `tests/`, and native backend round-trip checks are in `scripts/`.
@@ -26,8 +26,9 @@ entry = vault.add("./report.pdf", public_key)
 restored_path = vault.get(entry.file_id, secret_key)
 ```
 
-New blobs use the version 2 format, which authenticates a random file ID as
-AES-GCM associated data. Version 1 blobs remain decryptable. See
+New blobs use version 3, which authenticates each 1 MiB chunk independently,
+with a per-file nonce prefix and increasing chunk counter. Version 1 and
+version 2 blobs remain decryptable. See
 [`docs/DESIGN.md`](docs/DESIGN.md) for the format layout and manifest behavior.
 
 ## Requirements

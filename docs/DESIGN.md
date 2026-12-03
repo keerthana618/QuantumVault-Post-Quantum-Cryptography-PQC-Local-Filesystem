@@ -2,33 +2,38 @@
 
 ## Encrypted blob
 
-New blobs use format version 2:
+New blobs use format version 3 and are encrypted in 1 MiB chunks:
 
 | Field | Size |
 | --- | ---: |
 | Format version | 1 byte |
 | Random file ID | 16 bytes |
 | ML-KEM ciphertext | 768, 1088, or 1568 bytes |
-| AES-GCM nonce | 12 bytes |
-| Ciphertext and authentication tag | variable, including a 16-byte tag |
+| Plaintext size | 8 bytes |
+| Per-file nonce prefix | 4 bytes |
+| Repeated chunk records | Counter (8 bytes), ciphertext, and 16-byte tag |
 
 ML-KEM encapsulates a shared secret for the recipient. HKDF-SHA256 derives an
-AES-256 key from that secret using the nonce as salt. AES-256-GCM encrypts the
-file contents. The version, file ID, and ML-KEM ciphertext are authenticated
-as associated data, so changing the file ID or KEM ciphertext invalidates
-authentication. The file ID is a random UUID generated when a file is added.
+AES-256 key from that secret and the file ID and nonce prefix. Every chunk's
+12-byte AES-GCM nonce is its file's random 4-byte prefix followed by its
+8-byte monotonically increasing counter. Thus, counters make nonces unique
+within a file without retaining file contents in memory. The format version,
+file ID, KEM ciphertext, size, nonce prefix, and chunk counter are authenticated
+as associated data. The declared size determines how many chunks must exist,
+so truncation, reordering, counter edits, and trailing data are rejected.
+Decryption writes to a temporary file and publishes it only after every chunk
+authenticates.
 
-Version 1 blobs did not contain a file ID and authenticated only the version
-and KEM ciphertext. They remain readable for compatibility; new writes always
-use version 2.
+Version 2 blobs use a single nonce and remain decryptable, as do legacy version
+1 blobs, which did not contain a file ID. New writes always use version 3.
 
 ## Vault directory
 
-`FileVault(root).add(source, public_key)` writes an encrypted blob to
+`FileVault(root).add(source, public_key)` streams an encrypted blob to
 `root/files/<file-id>.qv` and records its UUID, original basename, plaintext
 size, UTC creation time, and SHA-256 blob digest in `root/manifest.json`.
-`FileVault(root).get(file_id, secret_key)` verifies the blob digest and
-authenticated file ID before writing plaintext to `root/restored/<basename>`.
+`FileVault(root).get(file_id, secret_key)` verifies the blob digest and streams
+authenticated plaintext to `root/restored/<basename>`.
 Both the manifest and written files are restricted to owner-only permissions
 where supported by the host operating system.
 

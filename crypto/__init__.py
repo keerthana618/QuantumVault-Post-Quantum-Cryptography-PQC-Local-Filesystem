@@ -23,8 +23,10 @@ from .kem import KEMFactory, MLKEM
 from .filevault import (
     decrypt_file,
     decrypt_file_bytes,
+    decrypt_file_stream,
     encrypt_file,
     encrypt_file_bytes,
+    encrypt_file_stream,
 )
 from .manifest import ManifestEntry, ManifestError, load_manifest
 from .vault import FileVault
@@ -56,6 +58,8 @@ __all__ = [
     "encrypt_file_bytes",
     "decrypt_file",
     "decrypt_file_bytes",
+    "encrypt_file_stream",
+    "decrypt_file_stream",
     "FileVault",
     "ManifestEntry",
     "ManifestError",
