@@ -37,6 +37,15 @@ authenticated plaintext to `root/restored/<basename>`.
 Both the manifest and written files are restricted to owner-only permissions
 where supported by the host operating system.
 
+`FileVault(root).rotate_keys(old_secret_key, new_public_key)` first stages and
+verifies replacement blobs for every manifest entry, preserving file IDs and
+metadata while updating each blob digest. Only after all replacements have
+been prepared are the encrypted blobs and manifest switched to the new key.
+If installation fails, backups are used to restore already replaced blobs and
+the previous manifest.
+The CLI stores the new private key at a separate path so the existing key is
+available until rotation succeeds.
+
 The manifest is not encrypted: filenames, sizes, timestamps, IDs, and blob
 hashes are visible to anyone who can read it. The SHA-256 digest detects
 accidental or uncoordinated blob changes; AES-GCM remains the authenticity

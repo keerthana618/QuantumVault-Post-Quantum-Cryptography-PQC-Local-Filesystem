@@ -59,6 +59,13 @@ def _build_parser() -> argparse.ArgumentParser:
     change = subparsers.add_parser("change-password", help="change a private-key password")
     change.add_argument("secret_key")
 
+    rotate = subparsers.add_parser("rotate-keys", help="re-wrap vault files with a new ML-KEM keypair")
+    rotate.add_argument("vault")
+    rotate.add_argument("--secret-key", required=True, help="current password-protected private key")
+    rotate.add_argument("--new-public-key", required=True, help="output path for the new public key")
+    rotate.add_argument("--new-secret-key", required=True, help="output path for the new password-protected private key")
+    rotate.add_argument("--variant", default="ML-KEM-768", choices=("ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"))
+
     return parser
 
 
@@ -126,6 +133,38 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Passwords do not match.")
             change_password(args.secret_key, old_password, new_password)
             print(args.secret_key)
+            return 0
+
+        if args.command == "rotate-keys":
+            old_key_path = Path(args.secret_key).resolve()
+            public_path = Path(args.new_public_key).resolve()
+            secret_path = Path(args.new_secret_key).resolve()
+            if public_path == secret_path or old_key_path in (public_path, secret_path):
+                raise ValueError("New key output paths must be distinct from each other and the current key.")
+            if public_path.exists() or secret_path.exists():
+                raise FileExistsError("New key output paths must not already exist.")
+
+            old_password = _password("Current private-key password: ")
+            old_secret_key = load_private_key(args.secret_key, old_password)
+            new_password = _password("New private-key password: ")
+            confirmation = _password("Confirm new private-key password: ")
+            if new_password != confirmation:
+                raise ValueError("Passwords do not match.")
+
+            new_public_key, new_secret_key = MLKEM(args.variant).generate_keypair()
+            save_private_key(str(secret_path), new_secret_key, new_password)
+            public_path.parent.mkdir(parents=True, exist_ok=True)
+            public_path.write_bytes(new_public_key)
+            os.chmod(public_path, 0o644)
+
+            updated = FileVault(args.vault).rotate_keys(
+                old_secret_key,
+                new_public_key,
+                args.variant,
+            )
+            print(f"Rotated {len(updated)} file(s).")
+            print(public_path)
+            print(secret_path)
             return 0
     except (CryptoError, KeystoreError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

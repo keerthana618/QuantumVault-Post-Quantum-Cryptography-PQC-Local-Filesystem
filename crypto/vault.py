@@ -14,6 +14,7 @@ from .errors import DecryptionError
 from .filevault import (
     CHUNK_SIZE,
     FORMAT_VERSION,
+    _variant_for_public_key,
     decrypt_file_bytes,
     decrypt_file_stream,
     encrypt_file_stream,
@@ -221,3 +222,187 @@ class FileVault:
         except OSError as exc:
             raise DecryptionError(f"Could not delete encrypted file {blob_path}: {exc}") from exc
         return entry
+
+    def rotate_keys(
+        self,
+        old_secret_key: bytes,
+        new_public_key: bytes,
+        variant: str | None = None,
+    ) -> list[ManifestEntry]:
+        """Re-encrypt every vault blob for a new ML-KEM public key.
+
+        Blobs are staged and verified before any current blob is replaced. If
+        installation fails, already replaced blobs are restored from backups.
+        """
+        from .kem import MLKEM
+
+        selected_variant = variant or _variant_for_public_key(bytes(new_public_key))
+        # Validate the new recipient even when this vault has no entries.
+        MLKEM(selected_variant).encapsulate(bytes(new_public_key))
+
+        entries = load_manifest(self.manifest_path)
+        if not entries:
+            return []
+
+        staged: dict[str, tuple[Path, ManifestEntry]] = {}
+        backups: dict[str, Path] = {}
+        installed: list[str] = []
+        preserve_backups: set[str] = set()
+        manifest_backup: Path | None = None
+        preserve_manifest_backup = False
+        manifest_update_started = False
+        try:
+            for file_id, entry in entries.items():
+                blob_path = self.files_dir / f"{file_id}.qv"
+                staged_path: Path | None = None
+                plaintext_path: Path | None = None
+                try:
+                    actual_hash = hashlib.sha256()
+                    with blob_path.open("rb") as encrypted_file:
+                        version = encrypted_file.read(1)
+                        encrypted_file.seek(0)
+                        while chunk := encrypted_file.read(CHUNK_SIZE):
+                            actual_hash.update(chunk)
+                    if not hmac.compare_digest(actual_hash.hexdigest(), entry.blob_sha256):
+                        raise DecryptionError(
+                            f"Stored file blob {file_id} does not match its manifest hash."
+                        )
+
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=self.files_dir,
+                        prefix=f".{file_id}.rotate-plain.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as plaintext_file:
+                        plaintext_path = Path(plaintext_file.name)
+                        os.chmod(plaintext_path, 0o600)
+                        if version == bytes((FORMAT_VERSION,)):
+                            with blob_path.open("rb") as encrypted_file:
+                                plaintext_size = decrypt_file_stream(
+                                    old_secret_key,
+                                    encrypted_file,
+                                    plaintext_file,
+                                    file_id=UUID(file_id).bytes,
+                                )
+                        else:
+                            blob = blob_path.read_bytes()
+                            plaintext = decrypt_file_bytes(
+                                old_secret_key,
+                                blob,
+                                file_id=(
+                                    UUID(file_id).bytes
+                                    if version != b"\x01"
+                                    else None
+                                ),
+                            )
+                            plaintext_file.write(plaintext)
+                            plaintext_size = len(plaintext)
+                        if plaintext_size != entry.size:
+                            raise DecryptionError(
+                                f"Decrypted file size does not match manifest entry {file_id}."
+                            )
+                        plaintext_file.flush()
+                        os.fsync(plaintext_file.fileno())
+
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=self.files_dir,
+                        prefix=f".{file_id}.rotate-blob.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as encrypted_file:
+                        staged_path = Path(encrypted_file.name)
+                        os.chmod(staged_path, 0o600)
+                        with plaintext_path.open("rb") as plaintext_file:
+                            encrypt_file_stream(
+                                new_public_key,
+                                plaintext_file,
+                                encrypted_file,
+                                entry.size,
+                                selected_variant,
+                                UUID(file_id).bytes,
+                            )
+                        encrypted_file.flush()
+                        os.fsync(encrypted_file.fileno())
+
+                    new_hash = hashlib.sha256()
+                    with staged_path.open("rb") as encrypted_file:
+                        while chunk := encrypted_file.read(CHUNK_SIZE):
+                            new_hash.update(chunk)
+                    staged[file_id] = (
+                        staged_path,
+                        ManifestEntry(
+                            file_id=entry.file_id,
+                            original_name=entry.original_name,
+                            size=entry.size,
+                            created_at=entry.created_at,
+                            blob_sha256=new_hash.hexdigest(),
+                        ),
+                    )
+                finally:
+                    if plaintext_path is not None and plaintext_path.exists():
+                        plaintext_path.unlink()
+                    if staged_path is not None and file_id not in staged and staged_path.exists():
+                        staged_path.unlink()
+
+            updated_entries = dict(entries)
+            for file_id, (_, entry) in staged.items():
+                updated_entries[file_id] = entry
+
+            for file_id, (staged_path, _) in staged.items():
+                blob_path = self.files_dir / f"{file_id}.qv"
+                backup_path = self.files_dir / f".{file_id}.rotate-backup"
+                os.link(blob_path, backup_path)
+                backups[file_id] = backup_path
+                os.replace(staged_path, blob_path)
+                installed.append(file_id)
+
+            manifest_existed = self.manifest_path.exists()
+            if manifest_existed:
+                manifest_backup = self.root / f".{self.manifest_path.name}.{uuid4().hex}.bak"
+                os.link(self.manifest_path, manifest_backup)
+            manifest_update_started = True
+            save_manifest(self.manifest_path, updated_entries)
+        except BaseException as exc:
+            rollback_errors: list[Exception] = []
+            for file_id in reversed(installed):
+                try:
+                    os.replace(backups[file_id], self.files_dir / f"{file_id}.qv")
+                except OSError as rollback_error:
+                    rollback_errors.append(rollback_error)
+                    preserve_backups.add(file_id)
+            if manifest_update_started:
+                if manifest_backup is not None:
+                    try:
+                        os.replace(manifest_backup, self.manifest_path)
+                        manifest_backup = None
+                    except OSError as rollback_error:
+                        rollback_errors.append(rollback_error)
+                        preserve_manifest_backup = True
+                elif not manifest_existed and self.manifest_path.exists():
+                    try:
+                        self.manifest_path.unlink()
+                    except OSError as rollback_error:
+                        rollback_errors.append(rollback_error)
+            if rollback_errors:
+                raise RuntimeError(
+                    "Key rotation failed and rollback was incomplete; preserve the rotation "
+                    "backup files before attempting recovery."
+                ) from exc
+            raise
+        finally:
+            for staged_path, _ in staged.values():
+                if staged_path.exists():
+                    staged_path.unlink()
+            for file_id, backup_path in backups.items():
+                if file_id not in preserve_backups and backup_path.exists():
+                    backup_path.unlink()
+            if (
+                manifest_backup is not None
+                and not preserve_manifest_backup
+                and manifest_backup.exists()
+            ):
+                manifest_backup.unlink()
+
+        return [updated_entries[file_id] for file_id in entries]

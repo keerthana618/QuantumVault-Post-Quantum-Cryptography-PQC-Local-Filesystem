@@ -107,7 +107,14 @@ python scripts/quantumvault.py list ./my-vault
 python scripts/quantumvault.py get ./my-vault <file-id> --secret-key ./secret.key
 python scripts/quantumvault.py delete ./my-vault <file-id>
 python scripts/quantumvault.py change-password ./secret.key
+python scripts/quantumvault.py rotate-keys ./my-vault \
+  --secret-key ./secret.key --new-public-key ./public-v2.key \
+  --new-secret-key ./secret-v2.key --variant ML-KEM-768
 ```
+
+Key rotation writes the replacement keypair to new paths and re-wraps every
+vault file before completing. Keep the existing private key until rotation
+finishes and verify the new key can restore files before retiring the old one.
 
 Use `python -c "import oqs; print(oqs.get_enabled_kem_mechanisms())"` to inspect available ML-KEM mechanisms and `python -c "import oqs; print(oqs.get_enabled_sig_mechanisms())"` to inspect available ML-DSA mechanisms.
 
@@ -115,4 +122,4 @@ Use `python -c "import oqs; print(oqs.get_enabled_kem_mechanisms())"` to inspect
 
 The ML-KEM, ML-DSA, AES-GCM, HKDF-SHA256, password-protected keystore, and file-envelope layers have working implementations and tests. ML-KEM and ML-DSA round-trip checks pass against the native standardized mechanisms in the configured liboqs build.
 
-This repository is a cryptographic component prototype, not yet a complete production vault application. The initial local add/get workflow and metadata format are implemented, but a secure CLI or GUI, key lifecycle management, backup and recovery, and hardened end-to-end integration are not yet implemented.
+This repository is a cryptographic component prototype, not yet a complete production vault application. It includes local vault operations, a CLI, password-protected keys, and key rotation; backup and recovery and hardened end-to-end integration remain out of scope.

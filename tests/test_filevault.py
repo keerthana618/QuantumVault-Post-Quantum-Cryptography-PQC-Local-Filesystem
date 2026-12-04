@@ -271,3 +271,108 @@ def test_filevault_processes_large_file_incrementally(tmp_path, monkeypatch):
     restored_path = vault.get(entry.file_id, secret_key)
 
     assert restored_path.read_bytes() == source.read_bytes()
+
+
+def test_filevault_key_rotation_rewraps_every_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("crypto.filevault.CHUNK_SIZE", 32)
+    monkeypatch.setattr("crypto.vault.CHUNK_SIZE", 32)
+    old_public, old_secret = MLKEM("ML-KEM-768").generate_keypair()
+    new_public, new_secret = MLKEM("ML-KEM-768").generate_keypair()
+    vault = FileVault(tmp_path / "vault")
+    contents = {
+        "first.bin": os.urandom(32 * 3 + 5),
+        "second.bin": b"second encrypted file",
+    }
+
+    original_entries = []
+    original_blobs = {}
+    for name, value in contents.items():
+        source = tmp_path / name
+        source.write_bytes(value)
+        entry = vault.add(source, old_public)
+        original_entries.append(entry)
+        original_blobs[entry.file_id] = (
+            vault.files_dir / f"{entry.file_id}.qv"
+        ).read_bytes()
+
+    rotated = vault.rotate_keys(old_secret, new_public)
+
+    assert [entry.file_id for entry in rotated] == [
+        entry.file_id for entry in original_entries
+    ]
+    assert all(
+        entry.blob_sha256 != old_entry.blob_sha256
+        for entry, old_entry in zip(rotated, original_entries)
+    )
+    for entry in rotated:
+        assert (
+            vault.files_dir / f"{entry.file_id}.qv"
+        ).read_bytes() != original_blobs[entry.file_id]
+        assert vault.get(entry.file_id, new_secret).read_bytes() == contents[entry.original_name]
+        with pytest.raises(DecryptionError):
+            vault.get(entry.file_id, old_secret)
+
+
+def test_key_rotation_staging_failure_leaves_vault_unchanged(tmp_path, monkeypatch):
+    old_public, old_secret = MLKEM("ML-KEM-768").generate_keypair()
+    new_public, _ = MLKEM("ML-KEM-768").generate_keypair()
+    vault = FileVault(tmp_path / "vault")
+    entries = []
+    before = {}
+    for name in ("first.bin", "second.bin"):
+        source = tmp_path / name
+        source.write_bytes(name.encode())
+        entry = vault.add(source, old_public)
+        entries.append(entry)
+        before[entry.file_id] = (
+            vault.files_dir / f"{entry.file_id}.qv"
+        ).read_bytes()
+
+    import crypto.vault as vault_module
+
+    original_encrypt = vault_module.encrypt_file_stream
+    calls = 0
+
+    def fail_on_second_file(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated encryption failure")
+        return original_encrypt(*args, **kwargs)
+
+    monkeypatch.setattr(vault_module, "encrypt_file_stream", fail_on_second_file)
+    with pytest.raises(RuntimeError, match="simulated"):
+        vault.rotate_keys(old_secret, new_public)
+
+    assert load_manifest(vault.manifest_path) == {entry.file_id: entry for entry in entries}
+    for entry in entries:
+        assert (
+            vault.files_dir / f"{entry.file_id}.qv"
+        ).read_bytes() == before[entry.file_id]
+        assert vault.get(entry.file_id, old_secret).read_bytes() == entry.original_name.encode()
+
+
+def test_key_rotation_manifest_failure_rolls_back_blobs(tmp_path, monkeypatch):
+    old_public, old_secret = MLKEM("ML-KEM-768").generate_keypair()
+    new_public, _ = MLKEM("ML-KEM-768").generate_keypair()
+    vault = FileVault(tmp_path / "vault")
+    source = tmp_path / "data.bin"
+    source.write_bytes(b"keep old key usable")
+    entry = vault.add(source, old_public)
+    blob_path = vault.files_dir / f"{entry.file_id}.qv"
+    old_blob = blob_path.read_bytes()
+    old_manifest = vault.manifest_path.read_bytes()
+
+    import crypto.vault as vault_module
+
+    def fail_manifest_write(_path, _entries):
+        raise OSError("simulated manifest failure")
+
+    monkeypatch.setattr(vault_module, "save_manifest", fail_manifest_write)
+    with pytest.raises(OSError, match="simulated"):
+        vault.rotate_keys(old_secret, new_public)
+
+    assert blob_path.read_bytes() == old_blob
+    assert vault.manifest_path.read_bytes() == old_manifest
+    assert vault.get(entry.file_id, old_secret).read_bytes() == source.read_bytes()
+    assert not list(vault.files_dir.glob("*.rotate-backup"))
