@@ -6,11 +6,13 @@ import hashlib
 import hmac
 import os
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .errors import DecryptionError
+from .errors import DecryptionError, InvalidKeyError
+from .sig import DEFAULT_VARIANT
 from .filevault import (
     CHUNK_SIZE,
     FORMAT_VERSION,
@@ -19,7 +21,14 @@ from .filevault import (
     decrypt_file_stream,
     encrypt_file_stream,
 )
-from .manifest import ManifestEntry, load_manifest, save_manifest
+from .manifest import (
+    ManifestEntry,
+    ManifestError,
+    load_manifest,
+    manifest_signature_path,
+    save_signed_manifest,
+    verify_manifest_signature,
+)
 
 
 def _write_private_file(path: Path, contents: bytes) -> None:
@@ -45,13 +54,45 @@ def _write_private_file(path: Path, contents: bytes) -> None:
             os.unlink(temp_path)
 
 
+@dataclass(frozen=True)
+class VaultVerificationReport:
+    manifest_signature_valid: bool
+    checked_blobs: int
+    invalid_blobs: tuple[str, ...]
+
+    @property
+    def valid(self) -> bool:
+        return self.manifest_signature_valid and not self.invalid_blobs
+
+
 class FileVault:
     """Store encrypted blobs under ``root/files`` and track them in a manifest."""
 
-    def __init__(self, root: str | os.PathLike):
+    def __init__(
+        self,
+        root: str | os.PathLike,
+        manifest_signing_key: bytes | None = None,
+        signature_variant: str = DEFAULT_VARIANT,
+    ):
         self.root = Path(root)
         self.files_dir = self.root / "files"
         self.manifest_path = self.root / "manifest.json"
+        self.manifest_signing_key = manifest_signing_key
+        self.signature_variant = signature_variant
+
+    def _save_entries(self, entries: dict[str, ManifestEntry]) -> None:
+        if self.manifest_signing_key is None:
+            raise ManifestError("A manifest signing key is required to modify the vault.")
+        save_signed_manifest(
+            self.manifest_path,
+            entries,
+            self.manifest_signing_key,
+            self.signature_variant,
+        )
+
+    def sign_manifest(self) -> None:
+        """Create or replace the detached signature for the current manifest."""
+        self._save_entries(load_manifest(self.manifest_path))
 
     def add(
         self,
@@ -62,6 +103,8 @@ class FileVault:
         """Encrypt a source file, store it by random ID, and record its metadata."""
         source_path = Path(source)
         plaintext_size = source_path.stat().st_size
+        if self.manifest_signing_key is None:
+            raise ManifestError("A manifest signing key is required to modify the vault.")
         entries = load_manifest(self.manifest_path)
         file_uuid = uuid4()
         if str(file_uuid) in entries:
@@ -106,7 +149,16 @@ class FileVault:
                 blob_sha256=blob_hash.hexdigest(),
             )
             entries[entry.file_id] = entry
-            save_manifest(self.manifest_path, entries)
+            try:
+                self._save_entries(entries)
+            except BaseException:
+                try:
+                    was_published = entry.file_id in load_manifest(self.manifest_path)
+                except ManifestError:
+                    was_published = True
+                if not was_published:
+                    blob_path.unlink(missing_ok=True)
+                raise
             return entry
         finally:
             if temp_path is not None and os.path.exists(temp_path):
@@ -202,6 +254,8 @@ class FileVault:
 
     def delete(self, file_id: str) -> ManifestEntry:
         """Remove a manifest entry and its encrypted blob."""
+        if self.manifest_signing_key is None:
+            raise ManifestError("A manifest signing key is required to modify the vault.")
         try:
             normalized_id = str(UUID(file_id))
         except (ValueError, AttributeError) as exc:
@@ -213,7 +267,7 @@ class FileVault:
         except KeyError as exc:
             raise DecryptionError(f"File ID {normalized_id} is not in the vault manifest.") from exc
 
-        save_manifest(self.manifest_path, entries)
+        self._save_entries(entries)
         blob_path = self.files_dir / f"{normalized_id}.qv"
         try:
             blob_path.unlink()
@@ -236,12 +290,15 @@ class FileVault:
         """
         from .kem import MLKEM
 
+        if self.manifest_signing_key is None:
+            raise ManifestError("A manifest signing key is required to modify the vault.")
         selected_variant = variant or _variant_for_public_key(bytes(new_public_key))
         # Validate the new recipient even when this vault has no entries.
         MLKEM(selected_variant).encapsulate(bytes(new_public_key))
 
         entries = load_manifest(self.manifest_path)
         if not entries:
+            self._save_entries(entries)
             return []
 
         staged: dict[str, tuple[Path, ManifestEntry]] = {}
@@ -249,7 +306,9 @@ class FileVault:
         installed: list[str] = []
         preserve_backups: set[str] = set()
         manifest_backup: Path | None = None
+        signature_backup: Path | None = None
         preserve_manifest_backup = False
+        preserve_signature_backup = False
         manifest_update_started = False
         try:
             for file_id, entry in entries.items():
@@ -359,11 +418,16 @@ class FileVault:
                 installed.append(file_id)
 
             manifest_existed = self.manifest_path.exists()
+            signature_path = manifest_signature_path(self.manifest_path)
+            signature_existed = signature_path.exists()
             if manifest_existed:
                 manifest_backup = self.root / f".{self.manifest_path.name}.{uuid4().hex}.bak"
                 os.link(self.manifest_path, manifest_backup)
+            if signature_existed:
+                signature_backup = self.root / f".{signature_path.name}.{uuid4().hex}.bak"
+                os.link(signature_path, signature_backup)
             manifest_update_started = True
-            save_manifest(self.manifest_path, updated_entries)
+            self._save_entries(updated_entries)
         except BaseException as exc:
             rollback_errors: list[Exception] = []
             for file_id in reversed(installed):
@@ -385,6 +449,18 @@ class FileVault:
                         self.manifest_path.unlink()
                     except OSError as rollback_error:
                         rollback_errors.append(rollback_error)
+                if signature_backup is not None:
+                    try:
+                        os.replace(signature_backup, signature_path)
+                        signature_backup = None
+                    except OSError as rollback_error:
+                        rollback_errors.append(rollback_error)
+                        preserve_signature_backup = True
+                elif not signature_existed and signature_path.exists():
+                    try:
+                        signature_path.unlink()
+                    except OSError as rollback_error:
+                        rollback_errors.append(rollback_error)
             if rollback_errors:
                 raise RuntimeError(
                     "Key rotation failed and rollback was incomplete; preserve the rotation "
@@ -404,5 +480,51 @@ class FileVault:
                 and manifest_backup.exists()
             ):
                 manifest_backup.unlink()
+            if (
+                signature_backup is not None
+                and not preserve_signature_backup
+                and signature_backup.exists()
+            ):
+                signature_backup.unlink()
 
         return [updated_entries[file_id] for file_id in entries]
+
+    def verify_vault(self, manifest_public_key: bytes) -> VaultVerificationReport:
+        """Check the manifest signature and every referenced vault blob hash."""
+        entries = load_manifest(self.manifest_path)
+        try:
+            signature_valid = verify_manifest_signature(
+                self.manifest_path,
+                manifest_public_key,
+                entries,
+            )
+        except InvalidKeyError:
+            signature_valid = False
+        invalid_blobs: list[str] = []
+        expected_names = {f"{file_id}.qv" for file_id in entries}
+
+        for file_id, entry in entries.items():
+            blob_path = self.files_dir / f"{file_id}.qv"
+            digest = hashlib.sha256()
+            try:
+                with blob_path.open("rb") as encrypted_file:
+                    while chunk := encrypted_file.read(CHUNK_SIZE):
+                        digest.update(chunk)
+            except OSError:
+                invalid_blobs.append(file_id)
+                continue
+            if not hmac.compare_digest(digest.hexdigest(), entry.blob_sha256):
+                invalid_blobs.append(file_id)
+
+        try:
+            for blob_path in self.files_dir.iterdir():
+                if blob_path.name.endswith(".qv") and blob_path.name not in expected_names:
+                    invalid_blobs.append(f"untracked:{blob_path.name}")
+        except OSError:
+            invalid_blobs.append("files-directory-unreadable")
+
+        return VaultVerificationReport(
+            manifest_signature_valid=signature_valid,
+            checked_blobs=len(entries),
+            invalid_blobs=tuple(sorted(invalid_blobs)),
+        )

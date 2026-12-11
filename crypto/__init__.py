@@ -29,7 +29,7 @@ from .filevault import (
     encrypt_file_stream,
 )
 from .manifest import ManifestEntry, ManifestError, load_manifest
-from .vault import FileVault
+from .vault import FileVault, VaultVerificationReport
 from .keystore import change_password, load_private_key, save_private_key
 
 __all__ = [
@@ -61,6 +61,7 @@ __all__ = [
     "encrypt_file_stream",
     "decrypt_file_stream",
     "FileVault",
+    "VaultVerificationReport",
     "ManifestEntry",
     "ManifestError",
     "load_manifest",

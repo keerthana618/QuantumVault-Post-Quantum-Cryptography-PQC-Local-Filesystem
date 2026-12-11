@@ -19,17 +19,22 @@ The `FileVault` API adds a file to a vault directory and restores it by ID:
 
 ```python
 from crypto import FileVault, MLKEM
+from crypto.sig import MLDSA
 
 public_key, secret_key = MLKEM("ML-KEM-768").generate_keypair()
-vault = FileVault("./my-vault")
+signing_public_key, signing_secret_key = MLDSA("ML-DSA-65").generate_keypair()
+vault = FileVault("./my-vault", signing_secret_key)
 entry = vault.add("./report.pdf", public_key)
 restored_path = vault.get(entry.file_id, secret_key)
+report = FileVault("./my-vault").verify_vault(signing_public_key)
 ```
 
 New blobs use version 3, which authenticates each 1 MiB chunk independently,
 with a per-file nonce prefix and increasing chunk counter. Version 1 and
 version 2 blobs remain decryptable. See
 [`docs/DESIGN.md`](docs/DESIGN.md) for the format layout and manifest behavior.
+Vault mutations require an ML-DSA manifest-signing key. The detached signature
+is stored as `manifest.json.sig`; verification requires the trusted public key.
 
 ## Requirements
 
@@ -95,26 +100,39 @@ python scripts/check_sig_roundtrip.py
 
 ## CLI
 
-The local CLI supports initialization, key generation, add/list/get/delete,
-and private-key password changes:
+The local CLI supports initialization, ML-KEM and ML-DSA key generation,
+add/list/get/delete, vault verification, and private-key password changes:
 
 ```bash
 python scripts/quantumvault.py init ./my-vault
 python scripts/quantumvault.py keygen --variant ML-KEM-768 \
   --public-key ./public.key --secret-key ./secret.key
-python scripts/quantumvault.py add ./my-vault ./report.pdf --public-key ./public.key
+python scripts/quantumvault.py sig-keygen --variant ML-DSA-65 \
+  --public-key ./manifest-signing.pub --secret-key ./manifest-signing.key
+python scripts/quantumvault.py add ./my-vault ./report.pdf \
+  --public-key ./public.key --manifest-secret-key ./manifest-signing.key
 python scripts/quantumvault.py list ./my-vault
 python scripts/quantumvault.py get ./my-vault <file-id> --secret-key ./secret.key
-python scripts/quantumvault.py delete ./my-vault <file-id>
+python scripts/quantumvault.py verify-vault ./my-vault \
+  --manifest-public-key ./manifest-signing.pub
+python scripts/quantumvault.py sign-manifest ./my-vault \
+  --manifest-secret-key ./manifest-signing.key
+python scripts/quantumvault.py delete ./my-vault <file-id> \
+  --manifest-secret-key ./manifest-signing.key
 python scripts/quantumvault.py change-password ./secret.key
 python scripts/quantumvault.py rotate-keys ./my-vault \
   --secret-key ./secret.key --new-public-key ./public-v2.key \
-  --new-secret-key ./secret-v2.key --variant ML-KEM-768
+  --new-secret-key ./secret-v2.key --variant ML-KEM-768 \
+  --manifest-secret-key ./manifest-signing.key
 ```
 
 Key rotation writes the replacement keypair to new paths and re-wraps every
 vault file before completing. Keep the existing private key until rotation
 finishes and verify the new key can restore files before retiring the old one.
+Keep the manifest-signing secret key separate from the vault; `verify-vault`
+reports signature validity and all missing, modified, or untracked blobs.
+Use `sign-manifest` to sign an existing unsigned manifest without changing its
+entries or blobs.
 
 Use `python -c "import oqs; print(oqs.get_enabled_kem_mechanisms())"` to inspect available ML-KEM mechanisms and `python -c "import oqs; print(oqs.get_enabled_sig_mechanisms())"` to inspect available ML-DSA mechanisms.
 

@@ -29,7 +29,7 @@ Version 2 blobs use a single nonce and remain decryptable, as do legacy version
 
 ## Vault directory
 
-`FileVault(root).add(source, public_key)` streams an encrypted blob to
+`FileVault(root, manifest_signing_key).add(source, public_key)` streams an encrypted blob to
 `root/files/<file-id>.qv` and records its UUID, original basename, plaintext
 size, UTC creation time, and SHA-256 blob digest in `root/manifest.json`.
 `FileVault(root).get(file_id, secret_key)` verifies the blob digest and streams
@@ -37,7 +37,20 @@ authenticated plaintext to `root/restored/<basename>`.
 Both the manifest and written files are restricted to owner-only permissions
 where supported by the host operating system.
 
-`FileVault(root).rotate_keys(old_secret_key, new_public_key)` first stages and
+Every manifest update is signed with ML-DSA using the explicitly supplied
+manifest-signing secret key. The detached signature is stored in
+`root/manifest.json.sig` and records the ML-DSA variant. The signature covers a
+canonical JSON representation of the manifest with a dedicated ML-DSA context.
+Keep the corresponding public key outside the vault and distribute it through
+a trusted channel. `FileVault(root).verify_vault(public_key)` verifies this
+signature, hashes every manifest-listed blob, and reports untracked `.qv`
+files. A missing or invalid signature makes the verification report invalid;
+verification still checks all listed blob hashes.
+`FileVault(root, manifest_signing_key).sign_manifest()` can add or refresh the
+signature without changing manifest entries, which supports migration of
+existing unsigned vaults.
+
+`FileVault(root, manifest_signing_key).rotate_keys(old_secret_key, new_public_key)` first stages and
 verifies replacement blobs for every manifest entry, preserving file IDs and
 metadata while updating each blob digest. Only after all replacements have
 been prepared are the encrypted blobs and manifest switched to the new key.
@@ -47,7 +60,9 @@ The CLI stores the new private key at a separate path so the existing key is
 available until rotation succeeds.
 
 The manifest is not encrypted: filenames, sizes, timestamps, IDs, and blob
-hashes are visible to anyone who can read it. The SHA-256 digest detects
-accidental or uncoordinated blob changes; AES-GCM remains the authenticity
-check for the encrypted contents. This prototype does not provide atomic
-transactions spanning the blob and manifest files.
+hashes are visible to anyone who can read it. Its signature protects its
+integrity and authenticates it to holders of the trusted public key. The
+SHA-256 digest detects blob changes, while AES-GCM remains the authenticity
+check for encrypted contents. A detached manifest and signature cannot be
+replaced as one filesystem operation; interrupted updates fail verification
+rather than silently accepting inconsistent data.
